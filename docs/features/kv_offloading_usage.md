@@ -4,10 +4,6 @@ This guide covers configuration of the [`OffloadingConnector`](disagg_prefill.md
 
 !!! note
     The `OffloadingConnector` currently supports CUDA, ROCm, and XPU only.
-    Its tiers, including P2P, do not support KV checksums. Setting
-    `"enable_kv_checksum": true` on this connector causes a startup error.
-    If you enable checksums on the parent `MultiConnector`, set
-    `"enable_kv_checksum": false` on `OffloadingConnector`.
 
 ## Overview
 
@@ -233,6 +229,18 @@ Requirements and limitations:
 - If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
 - Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
+
+## KV Checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify KV that `OffloadingConnector` loads from any tier, including KV fetched from a P2P peer.
+Each offloaded block carries an eight-byte checksum, bound to the block's prefix hash and the layers on that rank, which moves with the KV through every tier.
+Engines and files with and without checksums do not share KV, and the first load after enabling checksums misses KV stored without them.
+
+A load whose KV does not match follows `kv_load_failure_policy`.
+vLLM also drops the affected chunks from every tier and asks the P2P peer that served them to drop its copy.
+
+- **Supported layouts:** full-attention groups whose block size equals the hash block size, without `canonical_layout`, the replicated layout, or HiSparse. Other setups log a warning and load KV unverified.
+- **Sync loads:** `sync_load_budget_bytes` is ignored, since only asynchronous loads are verified.
 
 ## CPU cache occupancy metrics
 

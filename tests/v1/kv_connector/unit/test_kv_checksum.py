@@ -276,7 +276,9 @@ def test_unsupported_setups_fail_validation(monkeypatch, platform_supported, dep
 
 
 @pytest.mark.cpu_test
-def test_kv_checksum_validates_derived_offload_connector():
+def test_kv_checksum_validates_derived_offload_connector(monkeypatch):
+    # OffloadingConnector supports checksums; the simple one does not.
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "1")
     with pytest.raises(
         NotImplementedError, match="Offload.*Connector.*enable_kv_checksum"
     ):
@@ -284,6 +286,15 @@ def test_kv_checksum_validates_derived_offload_connector():
             cache_config=CacheConfig(kv_offloading_size=1),
             kv_transfer_config=KVTransferConfig(enable_kv_checksum=True),
         )
+
+
+@pytest.mark.cpu_test
+def test_kv_checksum_accepts_derived_offloading_connector():
+    config = VllmConfig(
+        cache_config=CacheConfig(kv_offloading_size=1),
+        kv_transfer_config=KVTransferConfig(enable_kv_checksum=True),
+    )
+    assert config.kv_transfer_config.kv_connector == "OffloadingConnector"
 
 
 @pytest.mark.cpu_test
