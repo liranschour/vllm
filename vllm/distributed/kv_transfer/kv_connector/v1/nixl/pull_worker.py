@@ -42,6 +42,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+        self._read_deadlines: dict[ReqId, float] = {}
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -81,6 +82,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
             self._read_blocks_for_req(*self._ready_requests.get_nowait())
+        if self._read_deadlines:
+            self._abort_overdue_reads()
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -124,6 +127,29 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._reqs_to_send[req_id] = expiration_time
 
         self._step_housekeeping()
+
+    def _abort_overdue_reads(self) -> None:
+        """Fail reads still running past remote_kv_wait_timeout. A handle that
+        cannot be released keeps its blocks, and the failure is reported only
+        once no handle is left."""
+        now = time.perf_counter()
+        for req_id, deadline in list(self._read_deadlines.items()):
+            handles = self._recving_transfers.get(req_id)
+            if handles is not None and now < deadline:
+                continue
+            del self._read_deadlines[req_id]
+            if handles is None:
+                continue
+            logger.warning(
+                "Aborting remote KV read for %s, still running past "
+                "remote_kv_wait_timeout; kv_load_failure_policy applies.",
+                req_id,
+            )
+            self._recving_transfers[req_id] = [
+                handle
+                for handle in handles
+                if not self._handle_failed_transfer(req_id, handle, self._recv_failures)
+            ]
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
         """Whether the remote's lease on the blocks has (nearly) run out, after
@@ -218,6 +244,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # then takes the notify-only path without registering a transfer.
             # Seed the entry so this rank still reports completion.
             self._recving_transfers.setdefault(req_id, [])
+            if (timeout := self.kv_transfer_config.remote_kv_wait_timeout) is not None:
+                self._read_deadlines[req_id] = time.perf_counter() + timeout
 
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))

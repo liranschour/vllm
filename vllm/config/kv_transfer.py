@@ -121,10 +121,11 @@ class KVTransferConfig:
 
     remote_kv_wait_timeout: float | None = None
     """Seconds a request with remote KV (do_remote_prefill) may wait on the
-    consumer before its load starts. Past it, kv_load_failure_policy applies:
+    consumer before its load starts, and, with the NIXL connector in pull mode,
+    seconds its KV read may run. Past either, kv_load_failure_policy applies:
     'fail' finishes the request with an error, 'recompute' prefills it locally.
-    Either way the producer is told to free the request's blocks. None (the
-    default) waits without limit. Loads already in progress are not affected."""
+    An aborted read keeps its blocks until NIXL releases its transfer handle.
+    None (the default) waits without limit."""
 
     enable_kv_checksum: bool = False
     """Checksum transferred KV blocks on the producer and verify them on the

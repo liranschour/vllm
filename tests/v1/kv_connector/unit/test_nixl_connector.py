@@ -2581,6 +2581,7 @@ def recv_worker():
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._read_deadlines = {}
     worker._replicated_pcp_done_sending = set()
     worker._expired_send_reqs = set()
     worker._invalid_block_ids = queue.Queue()
@@ -3685,6 +3686,28 @@ class TestPeerReplacement:
         assert self.transport.release_xfer_handle.call_count == (2 if failed else 1)
         self.transport.remove_remote_agent.assert_called_once_with("old")
         assert not self.worker._invalid_remote_engines
+
+    @pytest.mark.parametrize("release_fails", [False, True])
+    def test_read_past_remote_kv_wait_timeout_fails_once_released(self, release_fails):
+        """A read stuck in flight fails past remote_kv_wait_timeout, but its
+        blocks are handed back only once NIXL has released the transfer."""
+        self.worker.kv_transfer_config.remote_kv_wait_timeout = 0.01
+        self.transport.check_xfer_state.return_value = "PROC"
+        if release_fails:
+            self.transport.release_xfer_handle.side_effect = RuntimeError("busy")
+        self.worker.start_load_kv(self._request("old"))
+        give_up = time.monotonic() + 10
+        while not self.transport.release_xfer_handle.called:
+            assert time.monotonic() < give_up, "overdue read was not aborted"
+            assert not self._results().finished_recving
+            self.worker.start_load_kv(NixlConnectorMetadata())
+
+        if release_fails:
+            assert not self._results().finished_recving
+            self.transport.release_xfer_handle.side_effect = None
+            self.transport.check_xfer_state.return_value = "DONE"
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
 
     def test_waits_for_queued_notification(self):
         metadata = self._request("old", blocks=())
