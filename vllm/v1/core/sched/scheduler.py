@@ -186,6 +186,10 @@ class Scheduler(SchedulerInterface):
         self.connector = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
+        self.remote_kv_wait_timeout: float | None = None
+        # Remote KV loads not started yet, by request ID: when they give up.
+        # Insertion order is deadline order (constant timeout, monotonic clock).
+        self._remote_kv_wait_deadlines: dict[str, float] = {}
         self.defer_block_free = False
         self.defer_async_loads = False
         # Whether a preempted request's in-flight output must be dropped; see
@@ -205,6 +209,7 @@ class Scheduler(SchedulerInterface):
                 self.connector_prefix_cache_stats = PrefixCacheStats()
             kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
+            self.remote_kv_wait_timeout = kv_transfer_config.remote_kv_wait_timeout
 
             # With overlapping batches (async scheduling or PP), a step may
             # still be writing a freed request's KV blocks. A connector that
@@ -3014,6 +3019,8 @@ class Scheduler(SchedulerInterface):
             error_req_ids.update(failed_kv_load_req_ids)
             if self.aux_output_connector is not None:
                 self.aux_output_connector.loads_failed(failed_kv_load_req_ids)
+        if self.connector is not None and self._remote_kv_wait_deadlines:
+            error_req_ids.update(self._expire_remote_kv_waits())
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
@@ -3507,6 +3514,10 @@ class Scheduler(SchedulerInterface):
                     # Count P/D requests on arrival: connector matching is
                     # skipped while all run slots are taken.
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
+                    if self.remote_kv_wait_timeout is not None:
+                        self._remote_kv_wait_deadlines[request.request_id] = (
+                            time.monotonic() + self.remote_kv_wait_timeout
+                        )
             if self.collect_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
@@ -3614,6 +3625,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        self._remote_kv_wait_deadlines.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -4292,6 +4304,54 @@ class Scheduler(SchedulerInterface):
                 break
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
+
+    def _expire_remote_kv_waits(self) -> set[str]:
+        """Give up on remote KV loads that have not started by their deadline.
+
+        Only requests that hold no KV blocks are expired, so no transfer can
+        still write into anything they free. Returns the requests to fail
+        (kv_load_failure_policy='fail'); under 'recompute' they are marked to
+        prefill locally instead. Finishing or rescheduling them goes through
+        the connector, which tells the producer to free its blocks.
+        """
+        now = time.monotonic()
+        expired: list[Request] = []
+        # Everything up to the first future deadline is done with: expired,
+        # or its load has started (finished requests drop their own entry).
+        past_deadline: list[str] = []
+        for req_id, deadline in self._remote_kv_wait_deadlines.items():
+            if deadline > now:
+                break
+            past_deadline.append(req_id)
+            request = self.requests.get(req_id)
+            if (
+                request is not None
+                and request.status == RequestStatus.WAITING
+                and not self._holds_kv_blocks(request)
+                and (request.kv_transfer_params or {}).get("do_remote_prefill")
+                and not request.has_failed_kv_load
+            ):
+                expired.append(request)
+        for req_id in past_deadline:
+            del self._remote_kv_wait_deadlines[req_id]
+        if not expired:
+            return set()
+        logger.warning(
+            "%d request(s) waited more than %.1fs for their remote KV load to "
+            "start (kv_load_failure_policy=%s). Request IDs: %s",
+            len(expired),
+            self.remote_kv_wait_timeout,
+            "recompute" if self.recompute_kv_load_failures else "fail",
+            [request.request_id for request in expired],
+        )
+        if not self.recompute_kv_load_failures:
+            return {request.request_id for request in expired}
+        for request in expired:
+            # Read no external KV: the request prefills locally when admitted.
+            request.has_failed_kv_load = True
+            self._set_kv_fetch_stage(request, None)
+            self._refresh_queued_workload(request)
+        return set()
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""

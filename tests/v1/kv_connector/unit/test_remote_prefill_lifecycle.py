@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import time
 from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
@@ -8,6 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlConnectorMetadata,
+)
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -426,6 +430,96 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
     )
     assert request.request_id not in scheduler.requests
     assert not scheduler.schedule().has_pending_kv_transfers
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_remote_kv_wait_timeout_gives_up_on_loads_not_started(policy):
+    """A P/D request that cannot start its load (here: no free run slot, as
+    behind a long-running batch) gives up after remote_kv_wait_timeout instead
+    of waiting forever. It holds no KV blocks, so no transfer can write into
+    anything it frees. 'fail' errors it out and has the producer notified to
+    free its blocks; 'recompute' prefills it locally once admitted."""
+    vllm_config = create_vllm_config(max_num_seqs=1, kv_load_failure_policy=policy)
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.remote_kv_wait_timeout = 0.05
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    local = create_request(
+        block_size=block_size, num_tokens=block_size, max_tokens=10_000
+    )
+    scheduler.add_request(local)
+    scheduler_output = scheduler.schedule()
+    remote = create_request(
+        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    scheduler.add_request(remote)
+
+    deadline = time.monotonic() + 10
+    errored = False
+    while not (errored or remote.has_failed_kv_load):
+        assert time.monotonic() < deadline, "remote request never gave up"
+        assert remote.status == RequestStatus.WAITING
+        engine_outputs = scheduler.update_from_output(
+            scheduler_output, create_model_runner_output([local])
+        )
+        errored = any(
+            output.request_id == remote.request_id
+            and output.finish_reason == FinishReason.ERROR
+            for outputs in engine_outputs.values()
+            for output in outputs.outputs
+        )
+        scheduler_output = scheduler.schedule()
+
+    if policy == "fail":
+        assert errored
+        assert remote.request_id not in scheduler.requests
+        # The producer is told to free the prefill blocks (notify-only recv).
+        meta = scheduler_output.kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert not any(meta.reqs_to_recv[remote.request_id].local_block_ids)
+        return
+
+    # recompute: admitted once the slot frees, it prefills locally.
+    scheduler.finish_requests(local.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(scheduler_output, create_model_runner_output([]))
+    scheduler_output = scheduler.schedule()
+    assert remote.status == RequestStatus.RUNNING
+    assert scheduler_output.num_scheduled_tokens[remote.request_id] == (
+        remote.num_prompt_tokens
+    )
+
+
+def test_remote_kv_wait_timeout_spares_loads_in_progress():
+    """A load that has started holds blocks a transfer may still write into,
+    so remote_kv_wait_timeout must not fail it or free them."""
+    vllm_config = create_vllm_config()
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.remote_kv_wait_timeout = 0.05
+    scheduler = create_scheduler(vllm_config)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    num_free = block_pool.get_num_free_blocks()
+
+    start = time.monotonic()
+    while time.monotonic() - start < 0.2:
+        engine_outputs = scheduler.update_from_output(
+            scheduler_output, create_model_runner_output([])
+        )
+        assert not any(
+            output.request_id == request.request_id
+            for outputs in engine_outputs.values()
+            for output in outputs.outputs
+        )
+        scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not request.has_failed_kv_load
+    assert block_pool.get_num_free_blocks() == num_free
 
 
 def test_interleaved_lifecycle():

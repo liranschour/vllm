@@ -119,6 +119,13 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
+    remote_kv_wait_timeout: float | None = None
+    """Seconds a request with remote KV (do_remote_prefill) may wait on the
+    consumer before its load starts. Past it, kv_load_failure_policy applies:
+    'fail' finishes the request with an error, 'recompute' prefills it locally.
+    Either way the producer is told to free the request's blocks. None (the
+    default) waits without limit. Loads already in progress are not affected."""
+
     enable_kv_checksum: bool = False
     """Checksum transferred KV blocks on the producer and verify them on the
     consumer once loaded. Must be set on both sides; applies to requests with
@@ -147,6 +154,12 @@ class KVTransferConfig:
             raise ValueError(
                 "Please specify kv_role when kv_connector "
                 f"is set, supported roles are {get_args(KVRole)}"
+            )
+
+        if self.remote_kv_wait_timeout is not None and self.remote_kv_wait_timeout <= 0:
+            raise ValueError(
+                "remote_kv_wait_timeout must be positive, "
+                f"got {self.remote_kv_wait_timeout}"
             )
 
     @property
